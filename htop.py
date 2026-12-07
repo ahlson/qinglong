@@ -2,7 +2,7 @@ import psutil
 import os
 import sys
 import datetime
-from notify
+import notify
 
 
 # ============================================================
