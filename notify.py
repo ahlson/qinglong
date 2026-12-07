@@ -9,12 +9,12 @@ import requests
 # Bark 配置
 push_config = {
     "BARK_PUSH": os.getenv("BARK_PUSH", ""),
-    "BARK_ARCHIVE": os.getenv("BARK_ARCHIVE", ""),
-    "BARK_GROUP": os.getenv("BARK_GROUP", ""),
-    "BARK_SOUND": os.getenv("BARK_SOUND", ""),
+    "BARK_ARCHIVE": "",
+    "BARK_GROUP": "青龙",
+    "BARK_SOUND": "",
     "BARK_ICON": os.getenv("BARK_ICON", ""),
-    "BARK_LEVEL": os.getenv("BARK_LEVEL", ""),
-    "BARK_URL": os.getenv("BARK_URL", ""),
+    "BARK_LEVEL": "",
+    "BARK_URL": "",
 }
 
 
