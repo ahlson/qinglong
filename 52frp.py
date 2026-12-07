@@ -5,6 +5,19 @@
 52frp 青龙管理助手 V1.0
 功能：账户、流量、套餐、隧道、节点查询；隧道启动/禁用；Bark 推送
 环境变量：FRP52_TOKEN、BARK_URL
+1. 查询类参数
+account 查询 52frp 账户信息 账户余额、账户相关信息
+tunnels 查询所有隧道 隧道 ID、名称、状态、节点等
+traffic 查询流量使用情况 已用流量、剩余流量等
+packages 查询套餐信息 套餐余量、有效期等
+nodes 查询节点信息 节点列表、节点负载等
+2. 操作类参数
+enable 启用指定隧道 enable 12345
+disable 禁用指定隧道 disable 12345
+其中12345：隧道 ID，需要替换成你自己的实际 ID。
+
+示例
+task 52frp/52frp.py enable 12345
 """
 
 import os
