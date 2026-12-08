@@ -1,39 +1,33 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""青龙面板用：每天给一个人或多人各推一条「人生日报」。
+"""青龙面板用：每天给 profiles 里的每个人各推一条「人生日报」。
 
-一个环境变量搞定档案 + 天气配置，三种写法都支持：
+只需一个环境变量，多人共享一套和风天气 Key（host/key 只写一次）：
 
-1) 单人（原来的写法）：
-  LIFECOUNTER_PROFILE={"nickname":"小宋","gender":"男","lunar_birthday":"2002/12/08","region":"河南省郑州市中原区","qweather_host":"xxxx.qweatherapi.com","qweather_key":"xxx","lat":34.75,"lon":113.63}
-
-2) 多人（每人各带自己的天气配置）：
-  LIFECOUNTER_PROFILE=[{...小宋...},{...另一个人...}]
-
-3) 多人共享一套和风天气 Key（推荐，不用重复写 host/key）：
   LIFECOUNTER_PROFILE={"qweather_host":"xxxx.qweatherapi.com","qweather_key":"xxx",
     "profiles":[
-      {"nickname":"小宋","gender":"男","lunar_birthday":"2002/12/08","region":"河南省郑州市中原区","lat":34.75,"lon":113.63},
+      {"nickname":"小李","gender":"男","lunar_birthday":"2002/12/08","region":"河南省郑州市中原区","lat":34.75,"lon":113.63},
       {"nickname":"阿明","gender":"男","lunar_birthday":"1998/03/12","region":"北京市海淀区","lat":39.98,"lon":116.31}
     ]}
 
-本地只做一件事：把农历生日换算成公历，算出今天是你来到世界的第几天。
-天气由和风天气 API 取原始数据直接喂给 AI；节日、关心点、语气、天数怎么说全交给 AI 判断。
-运行时刻也传给 AI，早上/晚上/深夜由 AI 结合天气和日子自然说出来。
+本地只做：农历生日换算公历、生日倒计时、年龄、按经度换算当地时刻。
+天气由和风天气 API 取原始数据直接喂给 AI；正文全部由 AI 生成，不做本地内容校验。
 推送复用仓库里的 notify.py（notify.send），脚本里不写任何推送地址。
+AI 异常/超时时正文只推一个字：早
 
 青龙环境变量：
-  LIFECOUNTER_PROFILE  必填，上面任一写法
-  AI_API_KEY           大模型 API Key（必填，否则只发备用短句）
+  LIFECOUNTER_PROFILE  必填，上面这一种写法
+  AI_API_KEY           大模型 API Key（必填，否则只发"早"）
   AI_API_BASE          接口地址，默认 https://api.openai.com/v1
   AI_MODEL             模型名，默认 gpt-4o-mini
   AI_TIMEOUT           AI 超时秒数，默认 20
+  AI_RETRIES           AI 异常重试次数，默认 2
   DRY_RUN              设为 1 时只打印不推送（本地调试用）
 
 和风天气：免费注册 https://console.qweather.com ，建项目后拿 API Host 和 API Key。
   经纬度可直接从地图取，郑州中原区约 lat=34.75 lon=113.63。
 
-cron 示例： 5 0 * * * python3 /ql/data/scripts/LifeCounter.py
+cron 示例： 0 9 * * * python3 /ql/data/scripts/LifeCounter.py
 """
 
 import json
@@ -46,7 +40,7 @@ REQUIRED = ("nickname", "gender", "lunar_birthday", "region")
 WX_KEYS = ("qweather_host", "qweather_key", "lat", "lon")
 
 
-# ---------- 配置：一个 JSON 环境变量，支持单人 / 多人 ----------
+# ---------- 配置：一个 JSON 环境变量，多人共享一套和风天气 Key ----------
 def _load_profiles():
     raw = os.getenv("LIFECOUNTER_PROFILE", "").strip()
     if not raw:
@@ -56,32 +50,28 @@ def _load_profiles():
     except Exception as exc:
         raise RuntimeError(f"LIFECOUNTER_PROFILE 不是合法 JSON：{exc}") from exc
 
-    shared = {}
-    if isinstance(data, dict) and isinstance(data.get("profiles"), list):
-        people = data["profiles"]
-        shared = {k: data.get(k, "") for k in WX_KEYS}
-    elif isinstance(data, dict):
-        people = [data]
-    elif isinstance(data, list):
-        people = data
-    else:
-        raise RuntimeError("LIFECOUNTER_PROFILE 必须是对象或对象数组")
-
+    if not isinstance(data, dict) or not isinstance(data.get("profiles"), list):
+        raise RuntimeError(
+            "LIFECOUNTER_PROFILE 只接受一种写法："
+            '{"qweather_host":"...","qweather_key":"...","profiles":[{...},{...}]}，'
+            "示例见脚本顶部注释"
+        )
+    shared = {k: str(data.get(k, "")).strip() for k in ("qweather_host", "qweather_key")}
+    people = data["profiles"]
     if not people:
-        raise RuntimeError("LIFECOUNTER_PROFILE 里没有任何人")
+        raise RuntimeError("LIFECOUNTER_PROFILE.profiles 里没有任何人")
 
     result = []
     for i, person in enumerate(people, 1):
         if not isinstance(person, dict):
-            raise RuntimeError(f"LIFECOUNTER_PROFILE 第 {i} 项不是对象")
+            raise RuntimeError(f"profiles 第 {i} 项不是对象")
         missing = [k for k in REQUIRED if not str(person.get(k, "")).strip()]
         if missing:
-            raise RuntimeError(f"LIFECOUNTER_PROFILE 第 {i} 个人缺少字段：" + ", ".join(missing))
+            raise RuntimeError(f"profiles 第 {i} 个人缺少字段：" + ", ".join(missing))
         item = dict(person)
-        # 顶层共享天气配置兜底；再兜底到独立环境变量
-        for k in WX_KEYS:
-            if not str(item.get(k, "")).strip():
-                item[k] = shared.get(k, "") or os.getenv("QWEATHER_" + k.upper(), "")
+        # 共享的 host/key 注入每个人；坐标各人自带
+        for k, v in shared.items():
+            item[k] = v
         result.append(item)
     return result
 
@@ -197,8 +187,7 @@ def build_stats(today, profile):
         raise ValueError("农历生日格式应为 2002/12/08（闰月可加“闰”字）")
     by, bm, bd, bleap = int(m.group(1)), int(m.group(2)), int(m.group(3)), bool(m.group(4))
     birth = lunar_to_solar(by, bm, bd, bleap)
-    life_days = (today - birth).days + 1
-    if life_days < 1:
+    if birth > today:
         raise ValueError("出生日期晚于今天")
     ly, lm, ld, _ = solar_to_lunar(today)
     countdown = None
@@ -224,7 +213,6 @@ def build_stats(today, profile):
     if (today.month, today.day) < (birth.month, birth.day):
         age -= 1
     return {
-        "life_days": life_days,
         "lunar_today": lunar_text(ly, lm, ld),
         "birthday_countdown": countdown,
         "age": age,
@@ -251,16 +239,22 @@ def _time_desc(hour):
     return "深夜"
 
 
-def _fallback_greeting(hour):
-    if 5 <= hour < 11:
-        return "早上好"
-    if 11 <= hour < 13:
-        return "中午好"
-    if 13 <= hour < 18:
-        return "下午好"
-    if 18 <= hour < 23:
-        return "晚上好"
-    return "夜安"
+def _local_now(now, lon):
+    """按经度把北京时间换算成当地太阳时。
+
+    中国统一用北京时间（东经120°），但新疆等西部偏远地区天色比北京时间晚
+    两三个小时。经度每差 1 度差 4 分钟，偏西则地方时更早（数值更小）。
+    没有配经度或经度非法时原样返回北京时间。
+    """
+    if lon in (None, ""):
+        return now
+    try:
+        lo = float(lon)
+    except (TypeError, ValueError):
+        return now
+    if not -180 <= lo <= 180:
+        return now
+    return now + timedelta(minutes=(lo - 120.0) * 4)
 
 
 # ---------- 和风天气：坐标直查，一次拿全，不做地理编码 ----------
@@ -424,9 +418,9 @@ def ai_prompt(ctx):
     day_index = ctx["today"].toordinal() if "today" in ctx else 0
     style = styles[day_index % len(styles)]
 
-    return f"""以{nickname}朋友的身份，写一条发给他的日常问候。你现在的时间是{ctx['time_str']}（{ctx['time_desc']}）。
+    return f"""以{nickname}朋友的身份，写一条发给他的日常问候。他那边现在是当地时间 {ctx['time_str']}（{ctx['time_desc']}，已按当地经度换算好，照这个时段说话，别自己按北京时间猜）。
 
-写什么：先像朋友那样自然开口（用符合{ctx['time_desc']}的打招呼方式），再顺着今天的天气或日子聊两句贴切的关心，中间自然带一句他来到这世上已经 {ctx['life_days']} 天（数字照抄）。今天的语气风格：{style}。整段 120 字以内，写完收住，用句号或感叹号结尾。
+写什么：先像朋友那样自然开口（用符合{ctx['time_desc']}的打招呼方式），再顺着今天的天气或日子聊两句贴切的关心。今天的语气风格：{style}。整段 120 字以内，必须写成完整的一句话并用句号或感叹号收尾，不要写到一半停住。
 
 他那边的情况：
 - 今天 {ctx['date_str']}，{ctx['weekday']}，农历{ctx['lunar_today']}，在{ctx['region']}。
@@ -438,32 +432,6 @@ def ai_prompt(ctx):
 把这些天气数据当成你自己知道的情况，用朋友聊天的话说出来。你在外地，没亲眼见到，只说"你那边冷/雪大/路滑，当心点"这种话就够了；说冷就直说冷，零下十几度路面结冰是明摆着的，别用"可能"。有异常天气提醒时，把它变成你的一句叮嘱，不要念出提醒的名称或等级。只挑最要紧的一两点聊透，不要把温度、风、雪、雾挨个报一遍。数据里没写的事不要编。
 
 只输出这一段正文本身。不要标题、标签、列表、引号、表情、解释。"""
-
-
-def _check_content(text, ctx):
-    if not text:
-        return False, "空正文"
-    reasons = []
-    if text[-1] not in "。！？!?…~":
-        reasons.append("没有正常结尾")
-    if len(text) > 180:
-        reasons.append("正文过长")
-    if re.match(r"^(天气|提醒|标题)[:：]", text):
-        reasons.append("输出了标签")
-    if str(ctx["life_days"]) not in text:
-        reasons.append("正文缺少天数数字")
-    # 机器字段/等级词不许出现在正文里（提示词里已不再示范这些词，这里只做兜底）
-    bot_terms = ("体感温度", "能见度", "降水概率", "紫外线指数", "天气预警",
-                 "预警等级", "黄色预警", "橙色预警", "红色预警", "蓝色预警", "中等预警")
-    hits = [w for w in bot_terms if w in text]
-    if hits:
-        reasons.append("出现机器/等级词：" + "/".join(hits))
-    days = ctx["birthday_countdown"]
-    if days is not None and days >= 30 and "生日" in text:
-        reasons.append("错误地提了生日")
-    if days == 0 and ("生日" not in text or str(ctx["next_birthday_age"]) not in text):
-        reasons.append("生日祝福缺少正确岁数")
-    return (not reasons), "、".join(reasons)
 
 
 def _extract_text(choice):
@@ -494,7 +462,7 @@ def generate_content(ctx):
         retries = 2
     max_attempts = retries + 1
     if not key:
-        print("未配置 AI_API_KEY，本次只发备用短句")
+        print("未配置 AI_API_KEY，本次只发「早」")
         return None
 
     prompt = ai_prompt(ctx)
@@ -507,56 +475,41 @@ def generate_content(ctx):
                 json={
                     "model": model,
                     "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.8 if attempt == 0 else 0.4,
-                    "max_tokens": 800,
+                    "temperature": 0.8,
+                    "max_tokens": 1200,
                 },
                 timeout=timeout,
             )
             r.raise_for_status()
-            choice = r.json()["choices"][0]
-            finish = choice.get("finish_reason") or ""
-            text = _extract_text(choice)
+            text = _extract_text(r.json()["choices"][0])
             text = re.sub(r"^```(?:text)?|```$", "", text).strip().strip('"').strip()
-            ok, reason = _check_content(text, ctx)
-            if finish == "length":
-                ok, reason = False, "输出被截断"
-            if ok:
-                return text
+            if text:
+                return text  # AI 返回的正文直接用，不做本地内容校验
             if last:
-                print(f"[{ctx['nickname']}] AI 连续 {max_attempts} 次正文不合格（{reason}），本次只发备用短句")
+                print(f"[{ctx['nickname']}] AI 连续 {max_attempts} 次未返回正文，本次只发「早」")
                 return None
-            print(f"[{ctx['nickname']}] AI 正文不合格（{reason}），重试 {attempt + 1}/{retries}")
-            days = ctx["birthday_countdown"]
-            if days is not None and days >= 30:
-                rule = f"今天距离生日还有 {days} 天，全文禁止出现“生日”两个字。"
-            elif days == 0:
-                rule = f"今天是生日，必须写“{ctx['nickname']}，{ctx['next_birthday_age']}岁生日快乐”。"
-            else:
-                rule = "生日按上面的硬性规则处理。"
-            prompt = (ai_prompt(ctx)
-                      + f"\n\n【上次生成不合格：{reason}】请重写：写完整句子、正常结尾、120 字以内，"
-                      + f"正文必须出现数字 {ctx['life_days']}。{rule}")
+            print(f"[{ctx['nickname']}] AI 未返回正文，重试 {attempt + 1}/{retries}")
         except requests.Timeout:
             if last:
-                print(f"[{ctx['nickname']}] AI 生成超时（>{timeout}s），本次只发备用短句")
+                print(f"[{ctx['nickname']}] AI 生成超时（>{timeout}s），本次只发「早」")
                 return None
             print(f"[{ctx['nickname']}] AI 生成超时（>{timeout}s），重试 {attempt + 1}/{retries}")
             timeout = max(5, timeout // 2)  # 超时后缩短等待，避免整轮拖太久
         except requests.HTTPError as exc:
             status = getattr(exc.response, "status_code", 0)
             if status in (401, 403, 404, 429):
-                print(f"[{ctx['nickname']}] AI 接口返回 {status}（配置/额度问题），不重试，只发备用短句")
+                print(f"[{ctx['nickname']}] AI 接口返回 {status}（配置/额度问题），不重试，只发「早」")
                 return None
             if last:
-                print(f"[{ctx['nickname']}] AI 接口异常（{exc}），本次只发备用短句")
+                print(f"[{ctx['nickname']}] AI 接口异常（{exc}），本次只发「早」")
                 return None
             print(f"[{ctx['nickname']}] AI 接口异常（{exc}），重试 {attempt + 1}/{retries}")
         except Exception as exc:
             if last:
-                print(f"[{ctx['nickname']}] AI 生成失败（{exc}），本次只发备用短句")
+                print(f"[{ctx['nickname']}] AI 生成失败（{exc}），本次只发「早」")
                 return None
             print(f"[{ctx['nickname']}] AI 生成失败（{exc}），重试 {attempt + 1}/{retries}")
-    print(f"[{ctx['nickname']}] AI 连续 {max_attempts} 次未生成合格正文，本次只发备用短句")
+    print(f"[{ctx['nickname']}] AI 连续 {max_attempts} 次未返回正文，本次只发「早」")
     return None
 
 
@@ -577,16 +530,17 @@ def main():
             weather_cache[wx_key] = get_weather(person)
         weather = weather_cache[wx_key]
 
+        # 各地按自己的经度换算地方时：新疆等西部地区的天色比北京时间晚两三小时
+        local_now = _local_now(now, person.get("lon"))
         ctx = {
             "nickname": nickname,
             "today": today,
-            "date_str": f"{now.year}年{now.month}月{now.day}日",
-            "time_str": now.strftime("%Y年%m月%d日 %H:%M"),
-            "time_desc": _time_desc(now.hour),
-            "weekday": WEEKDAYS[now.weekday()],
+            "date_str": f"{local_now.year}年{local_now.month}月{local_now.day}日",
+            "time_str": local_now.strftime("%Y年%m月%d日 %H:%M"),
+            "time_desc": _time_desc(local_now.hour),
+            "weekday": WEEKDAYS[local_now.weekday()],
             "region": str(person["region"]).strip(),
             "lunar_today": stats["lunar_today"],
-            "life_days": stats["life_days"],
             "age": stats["age"],
             "birthday_countdown": stats["birthday_countdown"],
             "next_birthday_age": stats["next_birthday_age"],
@@ -594,7 +548,7 @@ def main():
         }
         content = generate_content(ctx)
         if not content:
-            content = f"{nickname}，第{stats['life_days']}个{_fallback_greeting(now.hour)}"
+            content = "早"
         title = f"「人生日报」{nickname}"
         print(title)
         print(content)
